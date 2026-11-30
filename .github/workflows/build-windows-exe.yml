@@ -1,0 +1,99 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      accelerator:
+        description: "Backend ONNX Runtime (cpu = paling stabil di semua PC Windows, directml = akselerasi GPU Windows)"
+        required: true
+        default: "cpu"
+        type: choice
+        options:
+          - cpu
+          - directml
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+          if ("${{ inputs.accelerator }}" -eq "directml") {
+            pip uninstall -y onnxruntime
+            pip install onnxruntime-directml>=1.19.0
+          }
+
+      - name: Run automated tests (metadata & engine verification)
+        shell: pwsh
+        run: |
+          pytest -v
+
+      - name: Generate Windows application icon
+        shell: pwsh
+        run: |
+          python assets/generate_icon.py
+
+      - name: Build BGRemoverPro.exe with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm bg_remover_pro.spec
+
+      - name: Verify executable and generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $exe = "dist\BGRemoverPro.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "BGRemoverPro.exe tidak ditemukan!"
+            exit 1
+          }
+          $sizeMB = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "Build sukses: $exe ($sizeMB MB)"
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          "$hash  BGRemoverPro.exe" | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BGRemoverPro-Windows-x64-${{ inputs.accelerator || 'cpu' }}
+          path: |
+            dist/BGRemoverPro.exe
+            dist/SHA256SUMS.txt
+            README.md
+          retention-days: 30
+
+      - name: Create GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/BGRemoverPro.exe
+            dist/SHA256SUMS.txt
