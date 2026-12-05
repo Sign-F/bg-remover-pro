@@ -16,6 +16,8 @@ def run_cli(args: argparse.Namespace) -> int:
     engine = BackgroundRemoverEngine()
     options = RemovalOptions(
         model_key=args.model,
+        refine_edges=not args.no_refine_edges,
+        mask_offset_px=args.mask_offset,
         decontaminate_colors=not args.no_decontaminate,
         feather_radius=args.feather,
         preserve_timestamps=not args.no_preserve_timestamps,
@@ -82,7 +84,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"Model AI yang digunakan (default: {DEFAULT_MODEL_KEY})",
     )
     parser.add_argument("--suffix", default="_nobg", help="Akhiran nama file output (default: _nobg)")
+    parser.add_argument(
+        "--mask-offset",
+        type=float,
+        default=0.0,
+        help="Geser pinggir mask dalam piksel: positif (+0.5..+5) memperluas, negatif (-5..-0.5) mengikis",
+    )
     parser.add_argument("--feather", type=float, default=0.0, help="Radius feather pinggir (px)")
+    parser.add_argument("--no-refine-edges", action="store_true", help="Matikan penyelarasan tepi Guided Filter")
     parser.add_argument("--no-decontaminate", action="store_true", help="Matikan hapus halo pinggir")
     parser.add_argument(
         "--no-preserve-timestamps",

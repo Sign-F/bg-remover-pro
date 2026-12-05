@@ -1,17 +1,21 @@
 # BG Remover Pro — Aplikasi Windows `.exe` Hapus Background Akurat (PNG Transparan + Metadata Utuh)
 
-Aplikasi desktop Windows (`.exe`) untuk menghapus background gambar (terutama **JPG/JPEG**) dengan akurasi sangat tinggi menggunakan model AI **BiRefNet** & **IS-Net**, menghasilkan **PNG transparan** sambil **mempertahankan seluruh metadata asli tanpa diubah**.
+Aplikasi desktop Windows (`.exe`) untuk menghapus background gambar (terutama **JPG/JPEG**) dengan akurasi sangat tinggi menggunakan model AI **BRIA RMBG 2.0**, **BiRefNet**, & **IS-Net**, menghasilkan **PNG transparan** sambil **mempertahankan seluruh metadata asli tanpa diubah**.
 
 ---
 
 ## Fitur Utama
 
-1. **Akurasi Potongan Sangat Tinggi (State-of-the-Art AI)**
-   - **BiRefNet General** *(default)* — akurasi tertinggi untuk produk, manusia, hewan, rambut, bulu, dan detail rumit (resolusi input 1024×1024).
-   - **BiRefNet Portrait** — dioptimalkan khusus untuk foto orang & helai rambut halus.
+1. **Akurasi Potongan Sangat Tinggi (State-of-the-Art AI + Edge Refinement)**
+   - **BRIA RMBG 2.0** *(default / rekomendasi)* — model SOTA terbaru dengan tepi sangat tajam dan paling tahan memakan area gelap/bayangan pada objek (~977 MB).
+   - **BiRefNet General** — akurat untuk objek umum, produk, rambut & detail rumit (~973 MB).
+   - **BiRefNet Dynamic** — varian multi-skala untuk foto portrait/landscape rasio non-persegi (~927 MB).
+   - **BiRefNet Portrait** — dioptimalkan khusus untuk foto orang & helai rambut halus (~973 MB).
    - **BiRefNet Lite** — lebih cepat di CPU dengan ketajaman tetap tinggi (~224 MB).
    - **IS-Net General** — ringan dan cepat untuk PC dengan RAM terbatas (~178 MB).
-   - **Color Decontamination (Hapus Halo Pinggir)** — menghilangkan bias/halo warna latar di pinggiran rambut & tepi semi-transparan.
+   - **Color Guided Filter (Pertajam Tepi)** — menyelaraskan alpha mask resolusi 1024×1024 tepat ke tepi piksel RGB asli beresolusi tinggi sehingga pinggir subjek tidak melenceng atau kemakan.
+   - **Geser Pinggir Mask (`-3.0` s/d `+3.0 px`)** — perluas (`+`) atau kikis (`-`) batas mask secara halus tanpa blur/feather.
+   - **Color Decontamination (Hapus Halo Pinggir)** — menghilangkan bias warna latar di tepi semi-transparan secara terlokalisasi tanpa merusak detail tipis.
 
 2. **Konversi JPG → PNG Transparan Tanpa Merubah Metadata**
    - **EXIF** disalin 100% utuh ke chunk `eXIf` PNG (kamera, lensa, tanggal pengambilan/`DateTimeOriginal`, GPS, copyright, MakerNote, Orientation — **identik byte-per-byte**).
@@ -68,7 +72,7 @@ Proyek ini sudah dilengkapi workflow otomatis di `.github/workflows/build-window
 
 ## Catatan Penggunaan Pertama di Windows
 
-- Saat pertama kali klik **Hapus Background**, aplikasi akan otomatis mengunduh model AI pilihan Anda (misalnya BiRefNet General ~973 MB atau BiRefNet Lite ~224 MB) ke `%LOCALAPPDATA%\BGRemoverPro\models`. Setelah itu aplikasi bisa berjalan **100% offline**.
+- Saat pertama kali klik **Hapus Background**, aplikasi akan otomatis mengunduh model AI pilihan Anda (misalnya BRIA RMBG 2.0 ~977 MB atau BiRefNet Lite ~224 MB) ke `%LOCALAPPDATA%\BGRemoverPro\models`. Setelah itu aplikasi bisa berjalan **100% offline**.
 - Untuk mode **portable** (misalnya di flashdisk), buat folder bernama `models` di sebelah `BGRemoverPro.exe` dan letakkan file `.onnx` di dalamnya.
 - Karena `.exe` hasil build sendiri belum memiliki sertifikat digital berbayar (code signing), Windows SmartScreen mungkin menampilkan peringatan pertama kali — cukup klik **More info → Run anyway**.
 
@@ -78,5 +82,5 @@ Proyek ini sudah dilengkapi workflow otomatis di `.github/workflows/build-window
 
 Selain GUI, aplikasi juga mendukung CLI:
 ```bash
-python main.py --cli foto.jpg -o hasil.png -m birefnet-general
+python main.py --cli foto.jpg -o hasil.png -m bria-rmbg-2.0 --mask-offset 0.5
 ```

@@ -27,13 +27,27 @@ class ModelSpec:
     mean: Tuple[float, float, float]
     std: Tuple[float, float, float]
     postprocess: str  # "auto_sigmoid" or "minmax"
+    output_index: int = 0  # Primary high-res mask output tensor index in ONNX graph
 
 
 MODELS: Dict[str, ModelSpec] = {
+    "bria-rmbg-2.0": ModelSpec(
+        key="bria-rmbg-2.0",
+        display_name="BRIA RMBG 2.0 (Rekomendasi — Paling Presisi)",
+        description="Model SOTA terbaru & default rembg: tepi tajam dan paling tahan memakan area gelap (~977 MB).",
+        filename="bria-rmbg-2.0.onnx",
+        url="https://github.com/danielgatis/rembg/releases/download/v0.0.0/bria-rmbg-2.0.onnx",
+        size_mb=977,
+        input_size=(1024, 1024),
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+        postprocess="minmax",
+        output_index=0,
+    ),
     "birefnet-general": ModelSpec(
         key="birefnet-general",
-        display_name="BiRefNet General (Akurasi Tertinggi)",
-        description="Model SOTA paling akurat untuk objek umum, produk, rambut & detail rumit (~973 MB).",
+        display_name="BiRefNet General (Objek Umum & Detail Halus)",
+        description="Model akurat untuk objek umum, produk, rambut & detail rumit (~973 MB).",
         filename="BiRefNet-general-epoch_244.onnx",
         url="https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-epoch_244.onnx",
         size_mb=973,
@@ -41,6 +55,20 @@ MODELS: Dict[str, ModelSpec] = {
         mean=(0.485, 0.456, 0.406),
         std=(0.229, 0.224, 0.225),
         postprocess="auto_sigmoid",
+        output_index=0,
+    ),
+    "birefnet-dynamic": ModelSpec(
+        key="birefnet-dynamic",
+        display_name="BiRefNet Dynamic (Multi-Skala & Rasio Bebas)",
+        description="Varian BiRefNet yang dilatih multi-resolusi untuk foto portrait/landscape non-persegi (~927 MB).",
+        filename="BiRefNet_dynamic-1024x1024.onnx",
+        url="https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet_dynamic-1024x1024.onnx",
+        size_mb=927,
+        input_size=(1024, 1024),
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+        postprocess="auto_sigmoid",
+        output_index=0,
     ),
     "birefnet-portrait": ModelSpec(
         key="birefnet-portrait",
@@ -53,6 +81,7 @@ MODELS: Dict[str, ModelSpec] = {
         mean=(0.485, 0.456, 0.406),
         std=(0.229, 0.224, 0.225),
         postprocess="auto_sigmoid",
+        output_index=0,
     ),
     "birefnet-general-lite": ModelSpec(
         key="birefnet-general-lite",
@@ -65,6 +94,7 @@ MODELS: Dict[str, ModelSpec] = {
         mean=(0.485, 0.456, 0.406),
         std=(0.229, 0.224, 0.225),
         postprocess="auto_sigmoid",
+        output_index=0,
     ),
     "isnet-general-use": ModelSpec(
         key="isnet-general-use",
@@ -77,10 +107,11 @@ MODELS: Dict[str, ModelSpec] = {
         mean=(0.5, 0.5, 0.5),
         std=(1.0, 1.0, 1.0),
         postprocess="minmax",
+        output_index=0,
     ),
 }
 
-DEFAULT_MODEL_KEY = "birefnet-general"
+DEFAULT_MODEL_KEY = "bria-rmbg-2.0"
 
 
 def get_app_base_dir() -> Path:
@@ -134,10 +165,16 @@ def get_model_path(model_key: str) -> Path:
     if portable_candidate.is_file() and portable_candidate.stat().st_size > 1_000_000:
         return portable_candidate
 
-    # Check legacy rembg cache (~/.u2net) so existing users don't re-download!
-    legacy_candidate = Path.home() / ".u2net" / spec.filename
-    if legacy_candidate.is_file() and legacy_candidate.stat().st_size > 1_000_000:
-        return legacy_candidate
+    # Check legacy rembg caches (~/.u2net and ~/.rembg/models) so existing users don't re-download!
+    rembg_candidates = [
+        Path.home() / ".u2net" / spec.filename,
+        Path.home() / ".u2net" / f"{spec.key}.onnx",
+        Path.home() / ".rembg" / "models" / spec.key / spec.filename,
+        Path.home() / ".rembg" / "models" / spec.key / f"{spec.key}.onnx",
+    ]
+    for candidate in rembg_candidates:
+        if candidate.is_file() and candidate.stat().st_size > 1_000_000:
+            return candidate
 
     return get_models_dir() / spec.filename
 

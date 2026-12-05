@@ -229,13 +229,21 @@ class BGRemoverApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
         ).grid(row=0, column=0, padx=12, pady=(10, 8), sticky="w")
 
+        self.refine_edges_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            opt_card,
+            text="Pertajam Tepi (Guided Filter)",
+            variable=self.refine_edges_var,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=1, column=0, padx=12, pady=(0, 8), sticky="w")
+
         self.decontam_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(
             opt_card,
             text="Hapus Halo Pinggir (De-fringe)",
             variable=self.decontam_var,
             font=ctk.CTkFont(size=12),
-        ).grid(row=1, column=0, padx=12, pady=(0, 8), sticky="w")
+        ).grid(row=2, column=0, padx=12, pady=(0, 8), sticky="w")
 
         self.preserve_time_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(
@@ -243,14 +251,31 @@ class BGRemoverApp(ctk.CTk):
             text="Pertahankan Tanggal File Asli",
             variable=self.preserve_time_var,
             font=ctk.CTkFont(size=12),
-        ).grid(row=2, column=0, padx=12, pady=(0, 10), sticky="w")
+        ).grid(row=3, column=0, padx=12, pady=(0, 10), sticky="w")
+
+        self.mask_offset_label = ctk.CTkLabel(
+            opt_card,
+            text="Geser Pinggir Mask: 0.0 px (Normal)",
+            font=ctk.CTkFont(size=12),
+        )
+        self.mask_offset_label.grid(row=4, column=0, padx=12, pady=(0, 2), sticky="w")
+
+        self.mask_offset_var = ctk.DoubleVar(value=0.0)
+        ctk.CTkSlider(
+            opt_card,
+            from_=-3.0,
+            to=3.0,
+            number_of_steps=12,
+            variable=self.mask_offset_var,
+            command=self._on_mask_offset_changed,
+        ).grid(row=5, column=0, padx=12, pady=(0, 8), sticky="ew")
 
         self.feather_label = ctk.CTkLabel(
             opt_card,
             text="Haluskan Pinggir (Feather): 0.0 px",
             font=ctk.CTkFont(size=12),
         )
-        self.feather_label.grid(row=3, column=0, padx=12, pady=(0, 2), sticky="w")
+        self.feather_label.grid(row=6, column=0, padx=12, pady=(0, 2), sticky="w")
 
         self.feather_var = ctk.DoubleVar(value=0.0)
         ctk.CTkSlider(
@@ -260,10 +285,10 @@ class BGRemoverApp(ctk.CTk):
             number_of_steps=30,
             variable=self.feather_var,
             command=self._on_feather_changed,
-        ).grid(row=4, column=0, padx=12, pady=(0, 10), sticky="ew")
+        ).grid(row=7, column=0, padx=12, pady=(0, 10), sticky="ew")
 
         meta_badge = ctk.CTkFrame(opt_card, fg_color=("#dff5e6", "#163825"))
-        meta_badge.grid(row=5, column=0, padx=12, pady=(0, 10), sticky="ew")
+        meta_badge.grid(row=8, column=0, padx=12, pady=(0, 10), sticky="ew")
         ctk.CTkLabel(
             meta_badge,
             text="✓ Metadata JPG (EXIF, XMP, ICC,\n   DPI, IPTC) disalin utuh ke PNG\n   transparan tanpa diubah.",
@@ -529,6 +554,16 @@ class BGRemoverApp(ctk.CTk):
                 text_color=("#b26a00", "#f6c177"),
             )
 
+    def _on_mask_offset_changed(self, val: float) -> None:
+        v = round(float(val) * 2.0) / 2.0
+        if v > 0.05:
+            tag = "Perluas"
+        elif v < -0.05:
+            tag = "Kikis"
+        else:
+            tag = "Normal"
+        self.mask_offset_label.configure(text=f"Geser Pinggir Mask: {v:+.1f} px ({tag})")
+
     def _on_feather_changed(self, val: float) -> None:
         self.feather_label.configure(text=f"Haluskan Pinggir (Feather): {val:.1f} px")
 
@@ -783,6 +818,8 @@ class BGRemoverApp(ctk.CTk):
 
         options = RemovalOptions(
             model_key=self._current_model_key(),
+            refine_edges=bool(self.refine_edges_var.get()),
+            mask_offset_px=float(self.mask_offset_var.get()),
             decontaminate_colors=bool(self.decontam_var.get()),
             feather_radius=float(self.feather_var.get()),
             preserve_timestamps=bool(self.preserve_time_var.get()),

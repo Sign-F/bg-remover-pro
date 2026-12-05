@@ -11,11 +11,13 @@ from PIL import Image
 from src.bg_remover import (
     BackgroundRemoverEngine,
     RemovalOptions,
+    apply_mask_offset,
     clean_alpha_mask,
     compose_rgba,
     decontaminate_foreground,
     postprocess_output,
     preprocess_image,
+    refine_alpha_guided,
 )
 from src.metadata_handler import verify_exif_preserved
 from src.model_manager import get_model_spec
@@ -40,6 +42,43 @@ def test_preprocess_shapes_and_normalization() -> None:
     assert np.isclose(t_is[0, 0, 0, 0], 0.5, atol=1e-4)
     assert np.isclose(t_is[0, 1, 0, 0], -0.5, atol=1e-4)
 
+    spec_bria = get_model_spec("bria-rmbg-2.0")
+    t_bria = preprocess_image(img, spec_bria)
+    assert t_bria.shape == (1, 3, 1024, 1024)
+    assert spec_bria.output_index == 0
+    assert spec_bria.postprocess == "minmax"
+
+
+def test_predict_alpha_uses_primary_output_head_zero_not_last_coarse_head() -> None:
+    """Multi-head models like IS-Net return [d1_finest, ..., d6_coarsest]; engine must read outputs[0]."""
+    engine = BackgroundRemoverEngine()
+
+    finest_head = np.zeros((1, 1, 32, 32), dtype=np.float32)
+    finest_head[:, :, 8:24, 8:24] = 1.0  # Sharp foreground in center
+
+    coarsest_head = np.zeros((1, 1, 32, 32), dtype=np.float32)
+    coarsest_head[:, :, 14:18, 14:18] = 1.0  # Shrunken/eaten blob in last head
+
+    class _FakeInput:
+        name = "input"
+
+    class _FakeSession:
+        def get_inputs(self):
+            return [_FakeInput()]
+
+        def run(self, _out_names, _feeds):
+            return [finest_head, coarsest_head]
+
+    engine._session = _FakeSession()
+    engine._loaded_model_key = "isnet-general-use"
+
+    img = Image.new("RGB", (32, 32), color=(128, 128, 128))
+    mask = engine.predict_alpha(img, "isnet-general-use")
+
+    # Pixel (10, 10) is inside finest_head [8:24, 8:24] but outside coarsest_head [14:18, 14:18]
+    assert mask[10, 10] > 0.9
+    assert mask[0, 0] < 0.05
+
 
 def test_postprocess_auto_sigmoid_handles_both_logits_and_probabilities() -> None:
     # Case 1: Raw logits in [-12, +12]
@@ -57,12 +96,54 @@ def test_postprocess_auto_sigmoid_handles_both_logits_and_probabilities() -> Non
     assert mask_from_probs[0, 0] == 0.0
     assert mask_from_probs[24, 32] == 1.0
 
-    # Case 3: IS-Net minmax mode
+    # Case 3: Low-confidence logits (e.g. dark subject peaking at +2.0) must normalize cleanly to 1.0
+    soft_logits = np.full((1, 1, 16, 16), -8.0, dtype=np.float32)
+    soft_logits[:, :, 4:12, 4:12] = 2.0
+    mask_soft = postprocess_output(soft_logits, (64, 48), postprocess_mode="auto_sigmoid")
+    assert mask_soft[0, 0] < 0.01
+    assert mask_soft[24, 32] > 0.99
+
+    # Case 4: IS-Net / BRIA RMBG 2.0 minmax mode
     raw_is = np.full((1, 1, 16, 16), 2.0, dtype=np.float32)
     raw_is[:, :, 4:12, 4:12] = 7.0
     mask_minmax = postprocess_output(raw_is, (32, 32), postprocess_mode="minmax")
     assert mask_minmax[0, 0] == 0.0
     assert mask_minmax[16, 16] == 1.0
+
+
+def test_refine_alpha_guided_aligns_blurry_edge_without_eating_interior() -> None:
+    h, w = 64, 64
+    rgb = np.full((h, w, 3), [30, 180, 40], dtype=np.uint8)  # Green background
+    rgb[16:48, 16:48] = [220, 40, 40]  # Crisp red foreground square
+
+    # Simulate slightly misaligned/soft upscaled mask around the square boundary
+    alpha = np.zeros((h, w), dtype=np.float32)
+    alpha[18:46, 18:46] = 1.0
+    alpha[15:49, 15:49] = np.maximum(alpha[15:49, 15:49], 0.5)
+
+    refined = refine_alpha_guided(rgb, alpha, radius=3)
+
+    # Interior foreground stays 100% opaque, exterior background stays 0.0
+    assert refined[32, 32] == 1.0
+    assert refined[2, 2] == 0.0
+    # True foreground edge pixel (16, 32) becomes significantly more opaque than background pixel (15, 32)
+    assert refined[16, 32] > refined[15, 32] + 0.3
+
+
+def test_apply_mask_offset_expands_and_contracts_cleanly() -> None:
+    alpha = np.zeros((32, 32), dtype=np.float32)
+    alpha[10:22, 10:22] = 1.0
+
+    expanded = apply_mask_offset(alpha, offset_px=1.0)
+    assert expanded[9, 15] == 1.0  # Expanded outward by 1 px
+    assert expanded[15, 15] == 1.0
+
+    half_expanded = apply_mask_offset(alpha, offset_px=0.5)
+    assert 0.45 <= half_expanded[9, 15] <= 0.55
+
+    contracted = apply_mask_offset(alpha, offset_px=-1.0)
+    assert contracted[10, 15] == 0.0  # Contracted inward by 1 px
+    assert contracted[15, 15] == 1.0
 
 
 def test_decontaminate_foreground_removes_green_halo_while_keeping_solid_fg_intact() -> None:

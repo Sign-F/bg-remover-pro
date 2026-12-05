@@ -1,12 +1,16 @@
 """High-accuracy ONNX background removal engine with lossless metadata preservation.
 
 Features:
-- Runs SOTA BiRefNet (General, Portrait, Lite) and IS-Net directly via ONNX Runtime
-  without heavy/fragile PyInstaller dependencies (no numba/llvmlite/pymatting).
+- Runs SOTA BRIA RMBG 2.0, BiRefNet (General, Dynamic, Portrait, Lite), and IS-Net
+  directly via ONNX Runtime without heavy/fragile PyInstaller dependencies
+  (no numba/llvmlite/pymatting).
 - Orientation-safe pipeline: transposes image upright for AI inference and inverse-transposes
   the resulting cutout back so the output PNG keeps the original EXIF Orientation intact.
-- Pure-NumPy foreground color decontamination (de-fringing) to eliminate background color
-  spill around fine hair and semi-transparent edges.
+- Pure-NumPy Color Guided Filter edge-aware mask refinement so upscaled 1024x1024 masks
+  snap sharply to the true high-resolution RGB subject contour without eating into the subject.
+- Optional sub-pixel mask expand/contract offset (+ expand / - contract) without blur.
+- Pure-NumPy foreground color decontamination (de-fringing) tuned to eliminate background color
+  spill around fine hair without smearing thin details.
 - Alpha cleanup and optional subtle edge feathering.
 """
 
@@ -43,10 +47,12 @@ class RemovalOptions:
     """User-configurable processing options."""
 
     model_key: str = DEFAULT_MODEL_KEY
+    refine_edges: bool = True  # Color Guided Filter to align upscaled alpha to high-res RGB edges
+    mask_offset_px: float = 0.0  # Expand (+0.5..+5.0) or Contract (-5.0..-0.5) mask edge in px
     decontaminate_colors: bool = True
-    decontaminate_strength: float = 0.85  # 0.0 .. 1.0
-    clean_alpha_low: float = 0.02  # Snap alpha < 2% to 0 (pure transparent)
-    clean_alpha_high: float = 0.98  # Snap alpha > 98% to 1 (pure opaque)
+    decontaminate_strength: float = 0.55  # 0.0 .. 1.0 (gentler default preserves fine edge details)
+    clean_alpha_low: float = 0.01  # Snap ultra-faint alpha < 1% to 0 (pure transparent)
+    clean_alpha_high: float = 0.95  # Solidify confident foreground >= 95% to prevent see-through dark areas
     feather_radius: float = 0.0  # Optional soft edge blur in pixels (0.0 .. 3.0)
     compress_level: int = 6  # PNG lossless compression level (0..9)
     preserve_timestamps: bool = True  # Preserve source file mtime/atime
@@ -94,18 +100,119 @@ def _box_blur_2d(arr: np.ndarray, radius: int) -> np.ndarray:
     return _box_blur_1d(_box_blur_1d(arr, radius, axis=0), radius, axis=1)
 
 
+def refine_alpha_guided(
+    rgb_uint8: np.ndarray,
+    alpha_float: np.ndarray,
+    radius: int = 0,
+    eps: float = 2e-3,
+) -> np.ndarray:
+    """Edge-aware Color Guided Filter localized to the alpha boundary band.
+
+    Snaps the upscaled 1024x1024 AI mask tightly to the true high-resolution RGB
+    edges of the subject, preventing subject edges from being eaten or misaligned
+    on high-resolution photos while keeping solid interior foreground and exterior
+    background 100% untouched.
+    """
+    alpha = np.clip(alpha_float.astype(np.float32), 0.0, 1.0)
+    h, w = alpha.shape
+    if min(h, w) < 8:
+        return alpha
+
+    r = int(radius) if radius > 0 else max(2, min(8, int(round(max(h, w) / 500.0))))
+
+    # Apply guided refinement strictly along the boundary transition band
+    transition = (alpha > 0.01) & (alpha < 0.99)
+    if not np.any(transition):
+        return alpha
+
+    band_dilated = _box_blur_2d(transition.astype(np.float32), r + 1)
+    blend_mask = np.clip(band_dilated * 6.0, 0.0, 1.0)
+
+    guide = rgb_uint8.astype(np.float32) / 255.0
+    ir, ig, ib = guide[..., 0], guide[..., 1], guide[..., 2]
+
+    mean_i = _box_blur_2d(guide, r)
+    mr, mg, mb = mean_i[..., 0], mean_i[..., 1], mean_i[..., 2]
+    mean_p = _box_blur_2d(alpha, r)
+
+    mean_ip = _box_blur_2d(guide * alpha[..., None], r)
+    cr = mean_ip[..., 0] - mr * mean_p
+    cg = mean_ip[..., 1] - mg * mean_p
+    cb = mean_ip[..., 2] - mb * mean_p
+
+    # Symmetric 3x3 local RGB covariance matrix Sigma + eps * I
+    v_rr = _box_blur_2d(ir * ir, r) - mr * mr + eps
+    v_rg = _box_blur_2d(ir * ig, r) - mr * mg
+    v_rb = _box_blur_2d(ir * ib, r) - mr * mb
+    v_gg = _box_blur_2d(ig * ig, r) - mg * mg + eps
+    v_gb = _box_blur_2d(ig * ib, r) - mg * mb
+    v_bb = _box_blur_2d(ib * ib, r) - mb * mb + eps
+
+    # Exact symmetric 3x3 inverse via cofactors
+    cof_rr = v_gg * v_bb - v_gb * v_gb
+    cof_rg = v_rb * v_gb - v_rg * v_bb
+    cof_rb = v_rg * v_gb - v_rb * v_gg
+    cof_gg = v_rr * v_bb - v_rb * v_rb
+    cof_gb = v_rg * v_rb - v_rr * v_gb
+    cof_bb = v_rr * v_gg - v_rg * v_rg
+
+    det = v_rr * cof_rr + v_rg * cof_rg + v_rb * cof_rb
+    inv_det = 1.0 / np.maximum(det, 1e-12)
+
+    a_r = (cof_rr * cr + cof_rg * cg + cof_rb * cb) * inv_det
+    a_g = (cof_rg * cr + cof_gg * cg + cof_gb * cb) * inv_det
+    a_b = (cof_rb * cr + cof_gb * cg + cof_bb * cb) * inv_det
+    b_term = mean_p - (a_r * mr + a_g * mg + a_b * mb)
+
+    mean_ar = _box_blur_2d(a_r, r)
+    mean_ag = _box_blur_2d(a_g, r)
+    mean_ab = _box_blur_2d(a_b, r)
+    mean_b = _box_blur_2d(b_term, r)
+
+    q = np.clip(mean_ar * ir + mean_ag * ig + mean_ab * ib + mean_b, 0.0, 1.0)
+    return np.clip(alpha * (1.0 - blend_mask) + q * blend_mask, 0.0, 1.0)
+
+
+def apply_mask_offset(alpha_float: np.ndarray, offset_px: float = 0.0) -> np.ndarray:
+    """Expand (> 0) or contract (< 0) an alpha mask smoothly in pixel units without blurring."""
+    offset = float(np.clip(offset_px, -5.0, 5.0))
+    if abs(offset) < 0.05:
+        return np.clip(alpha_float.astype(np.float32), 0.0, 1.0)
+
+    a = np.clip(alpha_float.astype(np.float32), 0.0, 1.0)
+    mag = abs(offset)
+    k0 = int(np.floor(mag))
+    k1 = int(np.ceil(mag))
+    frac = mag - k0
+
+    mask_u8 = Image.fromarray(np.clip(np.rint(a * 255.0), 0, 255).astype(np.uint8), mode="L")
+    filt_cls = ImageFilter.MaxFilter if offset > 0 else ImageFilter.MinFilter
+
+    def _step(k: int) -> np.ndarray:
+        if k <= 0:
+            return a
+        filtered = mask_u8.filter(filt_cls(size=2 * k + 1))
+        return np.asarray(filtered, dtype=np.float32) / 255.0
+
+    m0 = _step(k0)
+    if k1 == k0:
+        return m0
+    m1 = _step(k1)
+    return np.clip(m0 * (1.0 - frac) + m1 * frac, 0.0, 1.0)
+
+
 def decontaminate_foreground(
     rgb_uint8: np.ndarray,
     alpha_float: np.ndarray,
-    strength: float = 0.85,
+    strength: float = 0.55,
 ) -> np.ndarray:
     """Remove background color spill (halo/fringe) on semi-transparent edge pixels.
 
-    Uses multi-scale normalized foreground color propagation in pure NumPy:
-    - Confident foreground pixels (alpha >= 0.95) are NEVER altered (100% original RGB).
-    - Semi-transparent edge pixels (0 < alpha < 0.95) receive clean foreground RGB
-      propagated outward from nearby solid foreground regions, eliminating colored halos
-      around hair, fur, and soft edges.
+    Uses localized two-scale normalized foreground color propagation in pure NumPy:
+    - Confident foreground pixels (alpha >= 0.92) are NEVER altered (100% original RGB).
+    - Semi-transparent edge pixels (0 < alpha < 0.92) receive clean foreground RGB
+      propagated outward from immediately adjacent solid foreground regions, eliminating
+      colored halos without smearing thin structures from far away.
     - Fully transparent pixels (alpha == 0) are zeroed out for optimal PNG compression.
     """
     strength = float(np.clip(strength, 0.0, 1.0))
@@ -120,10 +227,10 @@ def decontaminate_foreground(
     if float(fg_conf.max()) < 0.05:
         return rgb_uint8.copy()
 
-    # Scale propagation radii proportionally to image size so high-res photos get clean hair edges
+    # Keep propagation radii localized so thin details (glasses, collars, hair) are never smeared
     max_dim = max(rgb.shape[0], rgb.shape[1])
-    base_r = max(2, min(16, int(round(max_dim / 350.0))))
-    radii = [base_r, max(2, base_r * 2), max(4, base_r * 4)]
+    base_r = max(2, min(6, int(round(max_dim / 600.0))))
+    radii = [base_r, max(2, base_r * 2)]
 
     est_color = rgb * fg_conf[..., None]
     est_weight = fg_conf.copy()
@@ -144,9 +251,8 @@ def decontaminate_foreground(
     valid_final = est_weight > 1e-4
     est_rgb = np.where(valid_final[..., None], est_color / np.maximum(est_weight[..., None], 1e-4), rgb)
 
-    # Full foreground recovery on semi-transparent fringe (alpha <= 0.85),
-    # smoothly fading to 0 change at alpha >= 0.95 so solid foreground stays 100% untouched
-    edge_factor = np.clip((0.95 - alpha) / 0.10, 0.0, 1.0) * strength
+    # Apply color decontamination strictly on semi-transparent fringe (alpha < 0.92)
+    edge_factor = np.clip((0.92 - alpha) / 0.12, 0.0, 1.0) * strength
     out_rgb = rgb * (1.0 - edge_factor[..., None]) + est_rgb * edge_factor[..., None]
 
     # Zero fully transparent pixels for clean PNG compression
@@ -156,11 +262,11 @@ def decontaminate_foreground(
 
 def clean_alpha_mask(
     alpha_float: np.ndarray,
-    low_cut: float = 0.02,
-    high_cut: float = 0.98,
+    low_cut: float = 0.01,
+    high_cut: float = 0.95,
     feather_radius: float = 0.0,
 ) -> np.ndarray:
-    """Clean faint background noise and optionally apply subtle edge feathering."""
+    """Clean faint background noise, solidify confident foreground, and optionally feather."""
     a = np.clip(alpha_float.astype(np.float32), 0.0, 1.0)
     low = float(np.clip(low_cut, 0.0, 0.45))
     high = float(np.clip(high_cut, 0.55, 1.0))
@@ -177,11 +283,11 @@ def clean_alpha_mask(
 
 
 def preprocess_image(rgb_image: Image.Image, spec: ModelSpec) -> np.ndarray:
-    """Resize and normalize RGB PIL image to [1, 3, H, W] float32 ONNX input tensor."""
+    """Resize (LANCZOS) and normalize RGB PIL image to [1, 3, H, W] float32 ONNX input tensor."""
     if rgb_image.mode != "RGB":
         rgb_image = rgb_image.convert("RGB")
 
-    resized = rgb_image.resize(spec.input_size, Image.Resampling.BILINEAR)
+    resized = rgb_image.resize(spec.input_size, Image.Resampling.LANCZOS)
     arr = np.asarray(resized, dtype=np.float32) / 255.0
 
     mean = np.array(spec.mean, dtype=np.float32).reshape(1, 1, 3)
@@ -221,9 +327,15 @@ def postprocess_output(
         else:
             pred = np.clip(pred, 0.0, 1.0)
 
-    # Resize alpha mask back to exact target image dimensions using smooth float image resizing
+        # Normalize dynamic range (matching rembg BiRefNet) when genuine foreground is present
+        mi = float(np.min(pred))
+        ma = float(np.max(pred))
+        if ma - mi > 1e-4 and ma > 0.25:
+            pred = (pred - mi) / (ma - mi)
+
+    # Resize alpha mask back to exact target image dimensions using crisp LANCZOS float resampling
     mask_pil = Image.fromarray(pred.astype(np.float32), mode="F")
-    mask_resized = mask_pil.resize(target_size, Image.Resampling.BILINEAR)
+    mask_resized = mask_pil.resize(target_size, Image.Resampling.LANCZOS)
     return np.clip(np.asarray(mask_resized, dtype=np.float32), 0.0, 1.0)
 
 
@@ -237,8 +349,16 @@ def compose_rgba(
         rgb_image = rgb_image.convert("RGB")
 
     rgb_arr = np.asarray(rgb_image, dtype=np.uint8)
+    alpha_work = np.clip(alpha_float.astype(np.float32), 0.0, 1.0)
+
+    if options.refine_edges:
+        alpha_work = refine_alpha_guided(rgb_arr, alpha_work)
+
+    if abs(options.mask_offset_px) >= 0.05:
+        alpha_work = apply_mask_offset(alpha_work, options.mask_offset_px)
+
     alpha_clean = clean_alpha_mask(
-        alpha_float,
+        alpha_work,
         low_cut=options.clean_alpha_low,
         high_cut=options.clean_alpha_high,
         feather_radius=options.feather_radius,
@@ -334,8 +454,9 @@ class BackgroundRemoverEngine:
             input_name = self._session.get_inputs()[0].name
             outputs = self._session.run(None, {input_name: tensor})
 
-        # Last output tensor is the finest segmentation head for multi-head models (and only head for single-output)
-        raw_out = outputs[-1]
+        # Select the primary full-resolution mask head defined by ModelSpec (index 0 for all rembg models)
+        out_idx = spec.output_index if -len(outputs) <= spec.output_index < len(outputs) else 0
+        raw_out = outputs[out_idx]
         return postprocess_output(raw_out, upright_rgb.size, spec.postprocess)
 
     def remove_background_image(
